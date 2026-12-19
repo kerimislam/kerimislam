@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Piano Coach">
+<meta name="theme-color" content="#f2f2f7">
+<title>Piano Coach</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, system-ui, "Helvetica Neue", sans-serif;
+    background: #f2f2f7;
+    color: #111;
+    display: flex;
+    justify-content: center;
+    min-height: 100vh;
+  }
+  .app {
+    width: 100%;
+    max-width: 900px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  h1 { font-size: 22px; margin: 8px 0 0; text-align: center; }
+  select, button {
+    font-size: 17px;
+    padding: 12px 16px;
+    border-radius: 12px;
+    border: none;
+    font-family: inherit;
+  }
+  select { background: #fff; width: 100%; }
+  .card { background: #fff; border-radius: 16px; padding: 8px; }
+  canvas { width: 100%; height: 240px; display: block; }
+  .progress { height: 8px; background: #ddd; border-radius: 4px; overflow: hidden; }
+  .bar { height: 100%; width: 0%; background: #34c759; transition: width .3s; }
+  #status { font-size: 19px; font-weight: 600; text-align: center; min-height: 52px; display: flex; align-items: center; justify-content: center; }
+  #status.wrong { color: #ff3b30; }
+  #status.ok { color: #248a3d; }
+  .row { display: flex; gap: 12px; }
+  .stat { flex: 1; text-align: center; background: #fff; border-radius: 16px; padding: 12px; }
+  .stat small { color: #666; font-size: 13px; }
+  .stat b { display: block; font-size: 26px; margin-top: 4px; }
+  .stat b.wrong { color: #ff3b30; }
+  .btn { flex: 1; color: #fff; font-weight: 600; background: #007aff; cursor: pointer; }
+  .btn.stop { background: #ff3b30; }
+  .btn.sec { background: #e5e5ea; color: #007aff; }
+  .hint { font-size: 13px; color: #666; text-align: center; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>Piano Coach</h1>
+
+  <select id="songSelect"></select>
+
+  <div class="card"><canvas id="staff"></canvas></div>
+
+  <div class="progress"><div class="bar" id="bar"></div></div>
+
+  <div id="status">Başlat'a basın ve highlight edilen notayı çalın</div>
+
+  <div class="row">
+    <div class="stat"><small>Beklenen</small><b id="expected">—</b></div>
+    <div class="stat"><small>Çaldığınız</small><b id="heard">—</b></div>
+  </div>
+
+  <div class="row">
+    <button class="btn" id="toggle">Başlat</button>
+    <button class="btn sec" id="restart">Baştan</button>
+  </div>
+
+  <p class="hint">Mikrofon erişimi için sayfanın HTTPS üzerinden açılması gerekir. Telefon/tablet mikrofonu piyanoya yakın tutun.</p>
+</div>
+
+<script>
+// ---------- Şarkılar (MIDI: C4 = 60) ----------
+const SONGS = [
+  { title: "Hot Cross Buns",
+    notes: [64, 62, 60, 64, 62, 60, 60, 60, 60, 60, 62, 62, 62, 62, 64, 62, 60] },
+  { title: "Twinkle, Twinkle",
+    notes: [60, 60, 67, 67, 69, 69, 67, 65, 65, 64, 64, 62, 62, 60] },
+  { title: "Mary Had a Little Lamb",
+    notes: [64, 62, 60, 62, 64, 64, 64, 62, 62, 62, 64, 67, 67] },
+  { title: "Ode to Joy",
+    notes: [64, 64, 65, 67, 67, 65, 64, 62, 60, 60, 62, 64, 64, 62, 62] }
+];
+
+// ---------- Nota yardımcıları ----------
+const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+const LETTER_OF = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];       // siyah tuşlar bemol değil diyez harfine göre
+const LETTER_PC = [0, 2, 4, 5, 7, 9, 11];
+const BLACK = [1, 3, 6, 8, 10];
+
+const noteName = m => NAMES[m % 12] + (Math.floor(m / 12) - 1);
+const stepOf = m => (Math.floor(m / 12) - 1) * 7 + LETTER_OF[m % 12]; // E4 = 30, C4 = 28
+
+// ---------- Perde tespiti (autocorrelation) ----------
+function detectMIDI(x, sr) {
+  const n = x.length;
+  let e = 0;
+  for (let i = 0; i < n; i++) e += x[i] * x[i];
+  if (Math.sqrt(e / n) < 0.01) return null;          // sessizlik kapısı
+
+  const minLag = Math.floor(sr / 1100);              // ~1100 Hz
+  const maxLag = Math.floor(sr / 60);                // ~60 Hz
+  if (maxLag + 1 >= n / 2) return null;
+  const win = n - maxLag;
+
+  const corr = new Float32Array(maxLag + 2);
+  let peak = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let num = 0, e1 = 0, e2 = 0;
+    for (let i = 0; i < win; i++) {
+      const a = x[i], b = x[i + lag];
+      num += a * b; e1 += a * a; e2 += b * b;
+    }
+    corr[lag] = num / Math.sqrt(e1 * e2 + 1e-9);
+    if (corr[lag] > peak) peak = corr[lag];
+  }
+  if (peak <= 0.8) return null;
+
+  // Tepeye yakın ilk yerel maksimum (oktav hatasını önler)
+  let best = -1;
+  for (let l = minLag + 1; l < maxLag; l++) {
+    if (corr[l] >= 0.9 * peak && corr[l] > corr[l - 1] && corr[l] >= corr[l + 1]) {
+      best = l; break;
+    }
+  }
+  if (best <= 0) return null;
+
+  // Parabolik interpolasyon
+  const a = corr[best - 1], b = corr[best], c = corr[best + 1];
+  const d = a - 2 * b + c;
+  const shift = d !== 0 ? 0.5 * (a - c) / d : 0;
+  const freq = sr / (best + shift);
+
+  const midi = Math.round(69 + 12 * Math.log2(freq / 440));
+  return (midi >= 36 && midi <= 96) ? midi : null;
+}
+
+// ---------- Durum ----------
+const state = {
+  song: 0,
+  idx: 0,
+  wrong: null,
+  heard: null,
+  candidate: null,
+  count: 0,
+  armed: true,
+  silence: 0
+};
+
+// ---------- Oyun mantığı ----------
+function processPitch(midi) {
+  state.heard = midi;
+
+  if (midi === null) {
+    state.silence++;
+    if (state.silence >= 2) {                // sessizlik, tekrarlanan notaları yeniden tetikler
+      state.armed = true;
+      state.candidate = null;
+      state.count = 0;
+    }
+    render();
+    return;
+  }
+  state.silence = 0;
+
+  if (midi === state.candidate) {
+    state.count++;
+  } else {                                   // yeni nota başlangıcı
+    state.candidate = midi;
+    state.count = 1;
+    state.armed = true;
+  }
+
+  const notes = SONGS[state.song].notes;
+  if (state.count >= 3 && state.armed && state.idx < notes.length) {
+    state.armed = false;
+    const expected = notes[state.idx];
+    if (midi === expected) {
+      state.wrong = null;
+      state.idx++;
+    } else {
+      state.wrong = midi;
+    }
+  }
+  render();
+}
+
+// ---------- Ses ----------
+let audioCtx = null, analyser = null, stream = null, buf = null;
+let running = false, lastTick = 0;
+
+async function startListening() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await audioCtx.resume();
+    const src = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 4096;
+    src.connect(analyser);
+    buf = new Float32Array(analyser.fftSize);
+    running = true;
+    setToggle(true);
+    setStatus("Dinleniyor...");
+    requestAnimationFrame(loop);
+  } catch (err) {
+    setStatus("Mikrofon hatası: " + err.message, "wrong");
+  }
+}
+
+function stopListening() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  stream = null; audioCtx = null; analyser = null;
+  state.heard = null;
+  setToggle(false);
+  setStatus("Durduruldu");
+  render();
+}
+
+function loop(now) {
+  if (!running) return;
+  if (now - lastTick > 40) {                 // ~25 kez/saniye analiz
+    lastTick = now;
+    analyser.getFloatTimeDomainData(buf);
+    processPitch(detectMIDI(buf, audioCtx.sampleRate));
+  }
+  requestAnimationFrame(loop);
+}
+
+// Sekme arka plana geçerse dinlemeyi durdur (iOS zaten askıya alır)
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && running) stopListening();
+});
+
+// ---------- Çizim ----------
+const canvas = document.getElementById("staff");
+
+function drawStaff() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const ls = Math.min(h / 9, 18);
+  const topY = h / 2 - 2 * ls;
+  const bottomY = topY + 4 * ls;
+  const left = 80, right = w - 20;
+
+  // Beş çizgi
+  g.strokeStyle = "#111";
+  g.lineWidth = 1.2;
+  for (let i = 0; i < 5; i++) {
+    const y = topY + i * ls;
+    g.beginPath(); g.moveTo(20, y); g.lineTo(right, y); g.stroke();
+  }
+
+  // Sol el anahtarı
+  g.fillStyle = "#111";
+  g.font = `${ls * 5.5}px serif`;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText("𝄞", 50, topY + 2 * ls);
+
+  const notes = SONGS[state.song].notes;
+  const start = Math.floor(Math.min(state.idx, notes.length - 1) / 8) * 8;
+  const end = Math.min(start + 8, notes.length);
+  const colW = (right - left) / 8;
+  const yOf = m => bottomY - (stepOf(m) - 30) * ls / 2;
+
+  for (let i = start; i < end; i++) {
+    const x = left + colW * (i - start + 0.5);
+    let color;
+    if (i < state.idx) color = "#34c759";
+    else if (i === state.idx) color = "#007aff";
+    else color = "#8e8e93";
+
+    drawNote(g, x, notes[i], color, ls, yOf);
+
+    // Yanlış çalınan nota: kırmızı
+    if (i === state.idx && state.wrong !== null) {
+      drawNote(g, x, state.wrong, "#ff3b30", ls, yOf);
+    }
+  }
+}
+
+function drawNote(g, x, m, color, ls, yOf) {
+  const s = stepOf(m);
+  const y = yOf(m);
+
+  // Yardımcı çizgiler
+  g.strokeStyle = "#111";
+  g.lineWidth = 1.2;
+  const ledger = t => {
+    const ly = bottomY_of(yOf, t);
+    g.beginPath(); g.moveTo(x - ls * 0.9, ly); g.lineTo(x + ls * 0.9, ly); g.stroke();
+  };
+  if (s <= 28) for (let t = 28; t >= s; t -= 2) ledger(t);
+  if (s >= 40) for (let t = 40; t <= s; t += 2) ledger(t);
+
+  // Nota başı
+  g.fillStyle = color;
+  g.beginPath();
+  g.ellipse(x, y, ls * 0.6, ls * 0.45, -0.3, 0, Math.PI * 2);
+  g.fill();
+
+  // Kuyruk
+  g.strokeStyle = color;
+  g.lineWidth = 1.5;
+  g.beginPath();
+  if (m < 71) {
+    const sx = x + ls * 0.55;
+    g.moveTo(sx, y); g.lineTo(sx, y - ls * 3.5);
+  } else {
+    const sx = x - ls * 0.55;
+    g.moveTo(sx, y); g.lineTo(sx, y + ls * 3.5);
+  }
+  g.stroke();
+
+  // Diyez işareti
+  if (BLACK.includes(m % 12)) {
+    g.fillStyle = color;
+    g.font = `${ls * 1.6}px serif`;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("♯", x - ls * 1.2, y);
+  }
+}
+
+// Yardımcı çizgi konumu (bottomY'ye yaklaşım: yOf ile aynı ölçek)
+function bottomY_of(yOf, step) {
+  // yOf(midi) = bottomY - (step-30)*ls/2 ; step'e karşılık gelen bir midi üretip yOf'u kullanıyoruz
+  const midi = stepToMidi(step);
+  return yOf(midi);
+}
+function stepToMidi(step) {
+  const octave = Math.floor(step / 7);
+  const letter = ((step % 7) + 7) % 7;
+  return (octave + 1) * 12 + LETTER_PC[letter];
+}
+
+// ---------- Arayüz ----------
+const el = {
+  select: document.getElementById("songSelect"),
+  bar: document.getElementById("bar"),
+  status: document.getElementById("status"),
+  expected: document.getElementById("expected"),
+  heard: document.getElementById("heard"),
+  toggle: document.getElementById("toggle"),
+  restart: document.getElementById("restart")
+};
+
+function setStatus(text, cls) {
+  el.status.textContent = text;
+  el.status.className = cls || "";
+}
+
+function setToggle(on) {
+  el.toggle.textContent = on ? "Durdur" : "Başlat";
+  el.toggle.classList.toggle("stop", on);
+}
+
+function render() {
+  const notes = SONGS[state.song].notes;
+  const done = state.idx >= notes.length;
+  el.bar.style.width = (state.idx / notes.length * 100) + "%";
+  el.expected.textContent = done ? "—" : noteName(notes[state.idx]);
+  el.heard.textContent = state.heard !== null ? noteName(state.heard) : "—";
+  el.heard.className = state.wrong !== null ? "wrong" : "";
+
+  if (done) {
+    setStatus("🎉 Şarkı tamamlandı!", "ok");
+  } else if (state.wrong !== null) {
+    setStatus("Yanlış nota: " + noteName(state.wrong) + ". Tekrar deneyin.", "wrong");
+  } else if (state.idx > 0 && running) {
+    setStatus("Harika! Sıradaki nota", "ok");
+  }
+  drawStaff();
+}
+
+function populateSongs() {
+  SONGS.forEach((s, i) => {
+    const o = document.createElement("option");
+    o.value = i; o.textContent = s.title;
+    el.select.appendChild(o);
+  });
+}
+
+el.select.addEventListener("change", () => {
+  state.song = Number(el.select.value);
+  resetProgress();
+});
+
+el.restart.addEventListener("click", resetProgress);
+
+el.toggle.addEventListener("click", () => {
+  if (running) stopListening();
+  else startListening();    // kullanıcı dokunuşu: iOS ses bağlamı için gerekli
+});
+
+function resetProgress() {
+  state.idx = 0;
+  state.wrong = null;
+  state.candidate = null;
+  state.count = 0;
+  state.armed = true;
+  setStatus(running ? "Sıradaki notayı çalın" : "Başlat'a basın ve highlight edilen notayı çalın");
+  render();
+}
+
+window.addEventListener("resize", drawStaff);
+populateSongs();
+render();
+</script>
+</body>
+</html>

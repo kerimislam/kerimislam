@@ -105,7 +105,7 @@ function detectMIDI(x, sr) {
   const n = x.length;
   let e = 0;
   for (let i = 0; i < n; i++) e += x[i] * x[i];
-  if (Math.sqrt(e / n) < 0.01) return null;          // sessizlik kapısı
+  if (Math.sqrt(e / n) < 0.003) return null;          // sessizlik kapısı
 
   const minLag = Math.floor(sr / 1100);              // ~1100 Hz
   const maxLag = Math.floor(sr / 60);                // ~60 Hz

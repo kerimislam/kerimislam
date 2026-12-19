@@ -295,17 +295,20 @@ function detectMIDI(x, sr) {
 }
 
 // ---------- Durum ----------
-// ---------- Durum ----------
 const state = {
   song: 0,
   beat: 0,
   hitR: false,
   hitL: false,
   wrong: null,
-  wrongCount: 0,
-  heardNames: []
+  heard: null,
+  candidate: null,
+  count: 0,
+  armed: true,
+  silence: 0
 };
 
+// Bu vuruşta gereken notalar tamamlanmışsa (veya sessizlikse) bir sonraki vuruşa geç
 function settle() {
   const S = SONGS[state.song];
   while (state.beat < S.total) {
@@ -319,64 +322,55 @@ function settle() {
   }
 }
 
-// ---------- Ses ve akor algılama ----------
-let audioCtx = null, analyser = null, stream = null, buf = null, freqData = null;
-let running = false, lastTick = 0;
-
-const noteFreq = m => 440 * Math.pow(2, (m - 69) / 12);
-const PRESENCE_DB = 15; // tepe, gürültü tabanının bu kadar dB üstündeyse nota "çalındı" sayılır
-
-// Beklenen notanın temel frekansında spektrum tepesi var mı?
-function isPresent(m, binHz, floorDb) {
-  const k = Math.round(noteFreq(m) / binHz);
-  let peak = -Infinity;
-  for (let i = k - 1; i <= k + 1; i++) {
-    if (i >= 0 && i < freqData.length && freqData[i] > peak) peak = freqData[i];
-  }
-  return peak > floorDb + PRESENCE_DB;
-}
-
-function judgeFrame() {
+// ---------- Oyun mantığı ----------
+function judge(m) {
   const S = SONGS[state.song];
   if (state.beat >= S.total) return;
-  const sr = audioCtx.sampleRate;
-  const binHz = sr / analyser.fftSize;
-
-  // Gürültü tabanı: 80–2000 Hz arası medyan dB
-  const lo = Math.floor(80 / binHz), hi = Math.floor(2000 / binHz);
-  const sorted = Array.from(freqData.subarray(lo, hi)).filter(v => isFinite(v)).sort((a, b) => a - b);
-  if (!sorted.length) return;
-  const floorDb = sorted[Math.floor(sorted.length / 2)];
-
   const r = S.R[state.beat], l = S.L[state.beat];
-  const rNeed = !!r && r.m !== null && !state.hitR;
-  const lNeed = !!l && l.m !== null && !state.hitL;
+  const rNeed = r && r.m !== null && !state.hitR;
+  const lNeed = l && l.m !== null && !state.hitL;
 
-  // Beklenen notaların hangisi şu an çalınıyor?
-  const found = [];
-  if (rNeed && isPresent(r.m, binHz, floorDb)) { state.hitR = true; found.push(r.m); }
-  if (lNeed && isPresent(l.m, binHz, floorDb)) { state.hitL = true; found.push(l.m); }
+  if (rNeed && m === r.m) state.hitR = true;
+  else if (lNeed && m === l.m) state.hitL = true;
+  else { state.wrong = m; return; }
 
-  if (found.length) {
-    state.heardNames = found.map(noteName);
-    state.wrong = null;
-    state.wrongCount = 0;
-    settle();
+  state.wrong = null;
+  settle();
+}
+
+function processPitch(midi) {
+  state.heard = midi;
+
+  if (midi === null) {
+    state.silence++;
+    if (state.silence >= 2) {
+      state.armed = true;
+      state.candidate = null;
+      state.count = 0;
+    }
+    render();
     return;
   }
+  state.silence = 0;
 
-  // Beklenmeyen nota: tek perde tespiti, 3 kare üst üste aynıysa "yanlış"
-  const m = detectMIDI(buf, sr);
-  state.heardNames = m !== null ? [noteName(m)] : [];
-  const isExpected = (r && rNeed && m === r.m) || (l && lNeed && m === l.m);
-  if (m !== null && !isExpected) {
-    state.wrongCount++;
-    if (state.wrongCount >= 3) state.wrong = m;
+  if (midi === state.candidate) {
+    state.count++;
   } else {
-    state.wrongCount = 0;
-    state.wrong = null;
+    state.candidate = midi;
+    state.count = 1;
+    state.armed = true;
   }
+
+  if (state.count >= 3 && state.armed) {
+    state.armed = false;
+    judge(midi);
+  }
+  render();
 }
+
+// ---------- Ses ----------
+let audioCtx = null, analyser = null, stream = null, buf = null;
+let running = false, lastTick = 0;
 
 async function startListening() {
   try {
@@ -388,10 +382,8 @@ async function startListening() {
     const src = audioCtx.createMediaStreamSource(stream);
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 4096;
-    analyser.smoothingTimeConstant = 0.3;
     src.connect(analyser);
     buf = new Float32Array(analyser.fftSize);
-    freqData = new Float32Array(analyser.frequencyBinCount);
     running = true;
     setToggle(true);
     setStatus("Dinleniyor...");
@@ -408,7 +400,7 @@ function stopListening() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (audioCtx) audioCtx.close();
   stream = null; audioCtx = null; analyser = null;
-  state.heardNames = [];
+  state.heard = null;
   setToggle(false);
   setStatus("Durduruldu");
   render();
@@ -419,21 +411,10 @@ function loop(now) {
   if (now - lastTick > 40) {
     lastTick = now;
     analyser.getFloatTimeDomainData(buf);
-    analyser.getFloatFrequencyData(freqData);
-    let e = 0;
-    for (let i = 0; i < buf.length; i++) e += buf[i] * buf[i];
-    if (Math.sqrt(e / buf.length) < 0.003) {
-      state.heardNames = [];
-      state.wrong = null;
-      state.wrongCount = 0;
-    } else {
-      judgeFrame();
-    }
-    render();
+    processPitch(detectMIDI(buf, audioCtx.sampleRate));
   }
   requestAnimationFrame(loop);
 }
-
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && running) stopListening();
@@ -621,7 +602,7 @@ function render() {
   const done = state.beat >= S.total;
   el.bar.style.width = (state.beat / S.total * 100) + "%";
   el.expected.textContent = expectedText(S);
-  el.heard.textContent = state.heardNames.join(" + ") || "—";
+  el.heard.textContent = state.heard !== null ? noteName(state.heard) : "—";
   el.heard.className = state.wrong !== null ? "wrong" : "";
 
   if (done) {
@@ -639,10 +620,11 @@ function resetProgress() {
   state.hitR = false;
   state.hitL = false;
   state.wrong = null;
-  state.wrongCount = 0;
-  state.heardNames = [];
+  state.candidate = null;
+  state.count = 0;
+  state.armed = true;
   settle();
-  setStatus(running ? "Sıradaki notaları çalın" : "Başlat'a basın ve highlight edilen notaları çalın");
+  setStatus(running ? "Sıradaki notayı çalın" : "Başlat'a basın ve highlight edilen notaları çalın");
   render();
 }
 
